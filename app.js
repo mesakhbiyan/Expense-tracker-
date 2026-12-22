@@ -15,11 +15,13 @@ function defaults() {
    ['bills','Bills',['Electricity','Water','Internet*']],['shopping','Shopping',['Clothes','Household']],['child','Child',['Diapers','School*','Toys']]]
   .forEach(([id, name, subs], i) => { rec['c-' + id] = { id: 'c-' + id, k: 'c', u: 0, name, color: i, order: i,
     subs: subs.map((s, j) => ({ id: `s-${id}-${j}`, name: s.replace('*', ''), fixed: s.endsWith('*') })) }; });
+  ['Salary','Bonus','Other income'].forEach((name, i) => { const id = 'i-' + i; rec[id] = { id, k: 'ic', u: 0, name, order: i }; });
   rec.people = { id: 'people', k: 'p', u: 0, names: ['Me', 'Partner'] };
   return rec;
 }
 const load = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
 const db = load('exp.db', null) || { rec: defaults(), dirty: {} };
+for (const [id, r] of Object.entries(defaults())) db.rec[id] ||= r;   // adds what newer versions introduce
 const prefs = load('exp.prefs', { me: 0, sync: null, since: null });
 const persist = () => { try { localStorage.setItem('exp.db', JSON.stringify(db)); localStorage.setItem('exp.prefs', JSON.stringify(prefs)); }
   catch { alert('Could not save on this phone. Storage may be full or blocked (private mode).'); } };
@@ -27,6 +29,9 @@ function put(r) { r.u = Math.max(Date.now(), (db.rec[r.id]?.u || 0) + 1); db.rec
 
 const all = (k) => Object.values(db.rec).filter((r) => r.k === k && !r.del);
 const cats = () => all('c').sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+const sources = () => all('ic').sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+const INCOME = '#0F6B50';
+function incomeInfo(x) { const c = db.rec[x.cat]; return { key: 'income', cat: 'Income', color: INCOME, sub: c && !c.del ? c.name || 'Unnamed' : 'Other income' }; }
 const liveSubs = (c) => c ? c.subs.filter((s) => !s.del) : [];
 const names = () => db.rec.people.names;
 function info(x) {
@@ -102,7 +107,7 @@ async function sync() {
 }
 
 /* ---------- screens ---------- */
-const ui = { tab: 'add', month: today().slice(0, 7), type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
+const ui = { tab: 'add', month: today().slice(0, 7), kind: 'e', source: null, type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
 const blank = () => ({ id: null, amount: '', cat: null, sub: null, note: '', date: today(), who: names()[prefs.me] });
 let form = blank();
 
@@ -111,9 +116,22 @@ const choice = (action, v, label, sel, cls = 'on') => `<button data-a="${action}
 
 const screens = {
   add() {
+    const kindBar = form.id ? '' : `<div class="seg" style="grid-template-columns:1fr 1fr">${[['e','Expense'],['i','Income']].map(([k, n]) => choice('kind', k, n, ui.kind === k, 'sel')).join('')}</div>`;
+    if (ui.kind === 'i') {
+      const list = sources(), src = list.find((c) => c.id === ui.source) || list[0];
+      ui.source = src?.id || null;
+      return `<h1>${form.id ? 'Edit income' : 'Add income'}</h1>${kindBar}
+<label class="card">Amount (Rp)<input id="amount" data-f="amount" inputmode="numeric" placeholder="0" value="${esc(form.amount)}"></label>
+<h2>Source</h2><div class="wrap">${list.map((c) => choice('source', c.id, c.name || 'Unnamed', c === src)).join('') || '<p class="muted">None yet. Add one in Setting.</p>'}</div>
+<label>Date<input type="date" data-f="date" value="${esc(form.date)}"></label>
+<h2>Received by</h2><div class="wrap">${names().map((n) => choice('who', n, n, n === form.who)).join('')}</div>
+<label>Note (optional)<input data-f="note" maxlength="200" value="${esc(form.note)}"></label>
+<p class="muted" role="status">${esc(ui.msg)}</p>
+<button class="primary" data-a="save">${form.id ? 'Update' : 'Save'}</button>${form.id ? '<button data-a="cancel">Cancel</button>' : ''}`;
+    }
     const list = cats(), cat = list.find((c) => c.id === form.cat) || list[0], subs = liveSubs(cat), sub = subs.find((s) => s.id === form.sub) || subs[0];
     form.cat = cat?.id || null; form.sub = sub?.id || null;
-    return `<h1>${form.id ? 'Edit expense' : 'Add expense'}</h1>
+    return `<h1>${form.id ? 'Edit expense' : 'Add expense'}</h1>${kindBar}
 <label class="card">Amount (Rp)<input id="amount" data-f="amount" inputmode="numeric" placeholder="0" value="${esc(form.amount)}"></label>
 <h2>Category</h2><div class="wrap">${list.map((c) => choice('cat', c.id, c.name || 'Unnamed', c === cat)).join('')}</div>
 <h2>Sub-category</h2><div class="wrap">${subs.map((s) => choice('sub', s.id, s.name || 'Unnamed', s === sub)).join('') || '<p class="muted">None yet. Add one in Setting.</p>'}</div>
@@ -130,19 +148,23 @@ const screens = {
     items.forEach((x) => { const g = groups[x.key] ||= { key: x.key, name: x.cat, color: x.color, value: 0, subs: {} }; g.value += x.amount; g.subs[x.sub] = (g.subs[x.sub] || 0) + x.amount; });
     const rows = Object.values(groups).sort((a, b) => b.value - a.value);
     let at = 0; const stops = rows.map((g) => `${g.color} ${at}% ${at += g.value / total * 100}%`);
-    return `<h1>Summary</h1>${monthBar()}<div class="seg">${['Total','Fixed','Variable'].map((t) => choice('type', t, t, t === ui.type, 'sel')).join('')}</div>
+    const sumOf = (k) => all(k).filter((x) => x.date.startsWith(ui.month)).reduce((a, x) => a + x.amount, 0);
+    const income = sumOf('i'), spent = sumOf('e'), gap = income - spent;
+    const line = (label, value, style = '') => `<div class="row" style="padding:4px 0;${style}"><span class="grow">${label}</span><b>${value}</b></div>`;
+    const balance = `<div class="card">${line('Income', rp(income))}${line('Total expense', rp(spent))}${line(gap < 0 ? 'Overspent' : 'Remaining', rp(Math.abs(gap)), `border-top:1px solid #E6EAE7;margin-top:4px;padding-top:8px;font-size:17px;color:${gap < 0 ? '#B3261E' : INCOME}`)}</div>`;
+    return `<h1>Summary</h1>${monthBar()}${balance}<h2>Expense chart</h2><div class="seg">${['Total','Fixed','Variable'].map((t) => choice('type', t, t, t === ui.type, 'sel')).join('')}</div>
 <div class="card" style="text-align:center"><div class="pie" role="img" aria-label="Spending by category" style="background:${total ? `conic-gradient(${stops.join(',')})` : '#E6EAE7'}"></div>
 <p class="muted">${ui.type === 'Total' ? 'Total spent' : ui.type + ' cost'}</p><strong style="font-size:22px">${rp(total)}</strong></div>
 ${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" style="width:100%" data-a="open" data-v="${esc(g.key)}"><span class="dot" style="background:${g.color}"></span><span class="grow" style="text-align:left">${esc(g.name)} · ${Math.round(g.value / total * 100)}%</span><b>${rp(g.value)}</b></button>${ui.open === g.key ? Object.entries(g.subs).map(([n, v]) => `<div class="row muted" style="padding:5px 0 5px 28px"><span class="grow">${esc(n)}</span><span>${rp(v)}</span></div>`).join('') : ''}`).join('')}</div>` : '<p class="muted">No expenses for this selection.</p>'}`;
   },
   history() {
-    const list = all('e').filter((x) => x.date.startsWith(ui.month)).map((x) => ({ ...x, ...info(x) }))
+    const list = [...all('e').map((x) => ({ ...x, ...info(x) })), ...all('i').map((x) => ({ ...x, ...incomeInfo(x) }))].filter((x) => x.date.startsWith(ui.month))
       .filter((x) => ui.filter === null || x.key === ui.filter).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
     const days = {}; list.forEach((x) => (days[x.date] ||= []).push(x));
     return `<h1>History</h1>${monthBar()}
-<div class="pills">${choice('filter', 'all', 'All', ui.filter === null, 'sel')}${cats().map((c) => choice('filter', c.id, c.name || 'Unnamed', ui.filter === c.id, 'sel')).join('')}</div>
+<div class="pills">${choice('filter', 'all', 'All', ui.filter === null, 'sel')}${choice('filter', 'income', 'Income', ui.filter === 'income', 'sel')}${cats().map((c) => choice('filter', c.id, c.name || 'Unnamed', ui.filter === c.id, 'sel')).join('')}</div>
 <button class="row" data-a="details" role="switch" aria-checked="${ui.details}" style="border:0"><span class="grow" style="text-align:left">Show details</span><b>${ui.details ? 'On' : 'Off'}</b></button>
-${Object.entries(days).map(([d, rows]) => `<h2>${Number(d.slice(8))} ${MONTHS[d.slice(5, 7) - 1]}</h2><div class="card">${rows.map((x) => `<div class="row"><span class="dot" style="background:${x.color}"></span><button class="plain row grow" data-a="edit" data-v="${esc(x.id)}" style="text-align:left"><span class="grow">${esc(x.sub)}${ui.details ? `<br><span class="muted">${esc(x.cat)} · ${esc(x.who)} · ${x.fixed ? 'Fixed' : 'Variable'}${x.note ? '<br>Note: ' + esc(x.note) : ''}</span>` : ''}</span><b>${rp(x.amount)}</b></button><button class="plain red" data-a="del" data-v="${esc(x.id)}" aria-label="Delete entry">×</button></div>`).join('')}</div>`).join('') || '<p class="muted">No expenses for this selection.</p>'}
+${Object.entries(days).map(([d, rows]) => `<h2>${Number(d.slice(8))} ${MONTHS[d.slice(5, 7) - 1]}</h2><div class="card">${rows.map((x) => `<div class="row"><span class="dot" style="background:${x.color}"></span><button class="plain row grow" data-a="edit" data-v="${esc(x.id)}" style="text-align:left"><span class="grow">${esc(x.sub)}${ui.details ? `<br><span class="muted">${esc(x.cat)} · ${esc(x.who)}${x.k === 'i' ? '' : x.fixed ? ' · Fixed' : ' · Variable'}${x.note ? '<br>Note: ' + esc(x.note) : ''}</span>` : ''}</span><b${x.k === 'i' ? ` style="color:${INCOME}"` : ''}>${x.k === 'i' ? '+ ' : ''}${rp(x.amount)}</b></button><button class="plain red" data-a="del" data-v="${esc(x.id)}" aria-label="Delete entry">×</button></div>`).join('')}</div>`).join('') || '<p class="muted">No expenses for this selection.</p>'}
 <p class="muted">Tap an entry to edit it.</p>`;
   },
   setting() {
@@ -152,14 +174,15 @@ ${prefs.sync ? `<div class="wrap" style="margin-top:8px"><button data-a="syncnow
 : `<label>Firebase config or setup code<textarea id="config" rows="4" autocomplete="off"></textarea></label><label>Passphrase (same on both phones, 16+ characters)<input id="pass" type="password" autocomplete="off"></label><button class="primary" data-a="on" style="margin-top:8px;width:100%">Turn on sync</button>`}</div>
 <div class="card"><h2>Names</h2>${names().map((n, i) => `<div class="row" style="margin-top:6px"><input data-c="name" data-i="${i}" aria-label="Person ${i + 1}" maxlength="20" value="${esc(n)}">${choice('me', i, prefs.me === i ? 'This phone ✓' : 'This phone', prefs.me === i)}</div>`).join('')}</div>
 <div class="card"><h2>Backup</h2><p class="muted">The backup file is not encrypted. Keep it private.</p><div class="wrap" style="margin-top:8px"><button data-a="export">Export</button><button data-a="import">Import</button></div><input type="file" id="file" accept=".json,application/json" hidden></div>
-<h2>Categories and sub-categories</h2><div class="card">${cats().map((c) => `<div class="row"><button class="plain" data-a="recolor" data-v="${esc(c.id)}" aria-label="Change colour"><span class="dot" style="display:block;width:22px;height:22px;border-radius:11px;background:${color(c.color)}"></span></button><input data-c="cat" data-i="${esc(c.id)}" aria-label="Category name" maxlength="30" value="${esc(c.name)}" style="font-weight:700"><button class="plain" data-a="expand" data-v="${esc(c.id)}" aria-label="Show sub-categories">${ui.setOpen === c.id ? '▾' : '▸'}</button><button class="plain red" data-a="delcat" data-v="${esc(c.id)}">Delete</button></div>
+<h2>Income sources</h2><div class="card">${sources().map((c) => `<div class="row" style="margin:4px 0"><input data-c="source" data-i="${esc(c.id)}" aria-label="Income source name" maxlength="30" value="${esc(c.name)}"><button class="plain red" data-a="delsource" data-v="${esc(c.id)}">Delete</button></div>`).join('')}<button class="plain" data-a="addsource"><b>+ Add income source</b></button></div>
+<h2>Expense categories and sub-categories</h2><div class="card">${cats().map((c) => `<div class="row"><button class="plain" data-a="recolor" data-v="${esc(c.id)}" aria-label="Change colour"><span class="dot" style="display:block;width:22px;height:22px;border-radius:11px;background:${color(c.color)}"></span></button><input data-c="cat" data-i="${esc(c.id)}" aria-label="Category name" maxlength="30" value="${esc(c.name)}" style="font-weight:700"><button class="plain" data-a="expand" data-v="${esc(c.id)}" aria-label="Show sub-categories">${ui.setOpen === c.id ? '▾' : '▸'}</button><button class="plain red" data-a="delcat" data-v="${esc(c.id)}">Delete</button></div>
 ${ui.setOpen === c.id ? liveSubs(c).map((s) => `<div class="row" style="padding:4px 0 0 24px"><input data-c="sub" data-i="${esc(c.id)}" data-s="${esc(s.id)}" aria-label="Sub-category name" maxlength="30" value="${esc(s.name)}"><button data-a="flip" data-v="${esc(s.id)}" style="padding:0 8px;font-size:12px">${s.fixed ? 'Fixed' : 'Variable'}</button><button class="plain red" data-a="delsub" data-v="${esc(s.id)}">Delete</button></div>`).join('') + `<button class="plain" data-a="addsub" style="margin-left:24px"><b>+ Add sub-category</b></button>` : ''}`).join('')}</div>
 <button data-a="addcat">+ Add category</button>`;
   }
 };
 function render() {
   $('view').innerHTML = screens[ui.tab]();
-  $('nav').innerHTML = [['add','Add expense'],['summary','Summary'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}">${n}</button>`).join('');
+  $('nav').innerHTML = [['add','Add'],['summary','Summary'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}">${n}</button>`).join('');
 }
 
 /* ---------- actions ---------- */
@@ -167,18 +190,22 @@ const editCat = (id, fn) => { const c = structuredClone(db.rec[id]); fn(c); put(
 const editSub = (id, fn) => editCat(ui.setOpen, (c) => fn(c.subs.find((s) => s.id === id)));
 const actions = {
   tab: (v) => { ui.tab = v; ui.msg = ''; window.scrollTo(0, 0); },
+  kind: (v) => { ui.kind = v; ui.msg = ''; },
+  source: (v) => { ui.source = v; },
+  delsource: (v) => { if (confirm('Delete this income source?')) put({ ...db.rec[v], del: true }); },
+  addsource: () => put({ id: 'i-' + uid(), k: 'ic', name: 'New source', order: Date.now() }),
   cat: (v) => { form.cat = v; form.sub = null; }, sub: (v) => { form.sub = v; }, who: (v) => { form.who = v; },
   save() {
     const amount = Number(form.amount.replace(/\D/g, ''));
     if (!amount) { ui.msg = 'Enter an amount first.'; return; }
     if (!form.date) { ui.msg = 'Choose a date.'; return; }
     const editing = !!form.id;
-    put({ id: form.id || uid(), k: 'e', amount, cat: form.cat, sub: form.sub, note: form.note.trim(), date: form.date, who: form.who });
-    ui.month = form.date.slice(0, 7); ui.filter = null; form = blank(); ui.msg = 'Saved ✓'; if (editing) ui.tab = 'history';
+    put({ id: form.id || uid(), k: ui.kind, amount, cat: ui.kind === 'i' ? ui.source : form.cat, sub: ui.kind === 'i' ? null : form.sub, note: form.note.trim(), date: form.date, who: form.who });
+    ui.month = form.date.slice(0, 7); ui.filter = null; form = blank(); ui.msg = 'Saved ✓'; if (editing) { ui.tab = 'history'; ui.kind = 'e'; }
   },
-  cancel() { form = blank(); ui.tab = 'history'; },
-  edit(id) { const x = db.rec[id]; form = { ...x, amount: x.amount.toLocaleString('id-ID') }; ui.tab = 'add'; ui.msg = ''; window.scrollTo(0, 0); },
-  del(id) { if (confirm('Delete this expense?')) { put({ ...db.rec[id], del: true }); if (form.id === id) form = blank(); } },
+  cancel() { form = blank(); ui.kind = 'e'; ui.tab = 'history'; },
+  edit(id) { const x = db.rec[id]; ui.kind = x.k; if (x.k === 'i') ui.source = x.cat; form = { ...x, amount: x.amount.toLocaleString('id-ID') }; ui.tab = 'add'; ui.msg = ''; window.scrollTo(0, 0); },
+  del(id) { if (confirm('Delete this expense?')) { put({ ...db.rec[id], del: true }); if (form.id === id) { form = blank(); ui.kind = 'e'; } } },
   month(v) { const [y, m] = ui.month.split('-').map(Number); ui.month = new Date(Date.UTC(y, m - 1 + Number(v), 1)).toISOString().slice(0, 7); ui.open = null; },
   type: (v) => { ui.type = v; }, open: (v) => { ui.open = ui.open === v ? null : v; },
   filter: (v) => { ui.filter = v === 'all' ? null : v; }, details: () => { ui.details = !ui.details; },
@@ -222,8 +249,8 @@ function importData(data) {
   if (data?.app !== 'expenses') throw new Error('not a backup');
   let n = 0;
   for (const r of Object.values(data.rec)) {
-    const valid = r && typeof r.id === 'string' && /^[\w-]+$/.test(r.id) && (r.k === 'e' ? Number.isFinite(r.amount) && typeof r.date === 'string'
-      : r.k === 'c' ? Array.isArray(r.subs) && Number.isInteger(r.color) : r.k === 'p' && Array.isArray(r.names));
+    const valid = r && typeof r.id === 'string' && /^[\w-]+$/.test(r.id) && (r.k === 'e' || r.k === 'i' ? Number.isFinite(r.amount) && typeof r.date === 'string'
+      : r.k === 'c' ? Array.isArray(r.subs) && Number.isInteger(r.color) : r.k === 'ic' ? typeof r.name === 'string' : r.k === 'p' && Array.isArray(r.names));
     if (valid && (!db.rec[r.id] || r.u > db.rec[r.id].u)) { db.rec[r.id] = r; db.dirty[r.id] = 1; n++; }
   }
   persist(); queueSync(); return n;
@@ -246,6 +273,7 @@ document.addEventListener('change', async (e) => {
     return render();
   }
   if (t.dataset.c === 'cat') editCat(t.dataset.i, (c) => { c.name = v; });
+  if (t.dataset.c === 'source') put({ ...db.rec[t.dataset.i], name: v });
   if (t.dataset.c === 'sub') editCat(t.dataset.i, (c) => { c.subs.find((s) => s.id === t.dataset.s).name = v; });
   if (t.dataset.c === 'name') {
     const p = structuredClone(db.rec.people), i = Number(t.dataset.i), old = p.names[i];
