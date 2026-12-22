@@ -1,0 +1,261 @@
+'use strict';
+const PALETTE = ['#FFB3BA','#BAE1FF','#FFE8A3','#BDF0C8','#D9C2F0','#FFD1A8','#B5EAEA','#F9C6E0','#D4E8A8','#C7CEEA','#EBD9C3','#C9DCE8'];
+const color = (i) => i < PALETTE.length ? PALETTE[i] : `hsl(${Math.round(i * 137.5) % 360},80%,85%)`;
+const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const rp = (n) => 'Rp ' + Number(n).toLocaleString('id-ID');
+const uid = () => Date.now().toString(36) + Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+
+/* ---------- data: saved on this phone ---------- */
+function defaults() {
+  const rec = {};
+  [['food','Food',['Groceries','Eating out','Snacks']],['transport','Transport',['Fuel','Parking','Ride-hailing']],
+   ['bills','Bills',['Electricity','Water','Internet*']],['shopping','Shopping',['Clothes','Household']],['child','Child',['Diapers','School*','Toys']]]
+  .forEach(([id, name, subs], i) => { rec['c-' + id] = { id: 'c-' + id, k: 'c', u: 0, name, color: i, order: i,
+    subs: subs.map((s, j) => ({ id: `s-${id}-${j}`, name: s.replace('*', ''), fixed: s.endsWith('*') })) }; });
+  rec.people = { id: 'people', k: 'p', u: 0, names: ['Me', 'Partner'] };
+  return rec;
+}
+const load = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+const db = load('exp.db', null) || { rec: defaults(), dirty: {} };
+const prefs = load('exp.prefs', { me: 0, sync: null, since: null });
+const persist = () => { try { localStorage.setItem('exp.db', JSON.stringify(db)); localStorage.setItem('exp.prefs', JSON.stringify(prefs)); }
+  catch { alert('Could not save on this phone. Storage may be full or blocked (private mode).'); } };
+function put(r) { r.u = Math.max(Date.now(), (db.rec[r.id]?.u || 0) + 1); db.rec[r.id] = r; db.dirty[r.id] = 1; persist(); queueSync(); }
+
+const all = (k) => Object.values(db.rec).filter((r) => r.k === k && !r.del);
+const cats = () => all('c').sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+const liveSubs = (c) => c ? c.subs.filter((s) => !s.del) : [];
+const names = () => db.rec.people.names;
+function info(x) {
+  const c = db.rec[x.cat], s = c?.subs.find((v) => v.id === x.sub), live = c && !c.del;
+  return { key: live ? c.id : '', cat: live ? c.name || 'Unnamed' : 'Other', color: live ? color(c.color) : '#C9CECB',
+    sub: live && s && !s.del ? s.name || 'Unnamed' : 'No sub-category', fixed: !!s?.fixed };
+}
+
+/* ---------- encryption and sync ---------- */
+const b64 = (buf) => { let s = ''; new Uint8Array(buf).forEach((b) => s += String.fromCharCode(b)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function derive(pass, project) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass.normalize('NFKC').trim()), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', iterations: 600000, salt: new TextEncoder().encode('expenses:' + project) }, base, 512));
+  return { key: b64(bits.slice(0, 32)), vault: Array.from(bits.slice(32), (b) => b.toString(16).padStart(2, '0')).join('') };
+}
+const aes = () => crypto.subtle.importKey('raw', unb64(prefs.sync.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function seal(key, rec) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(rec.id) }, key, new TextEncoder().encode(JSON.stringify(rec)));
+  return b64(iv) + '.' + b64(data);
+}
+async function open_(key, id, text) {
+  const [iv, data] = text.split('.');
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv), additionalData: new TextEncoder().encode(id) }, key, unb64(data))));
+}
+let status = '', running = false, again = false, timer;
+const setStatus = (t) => { status = t; const el = $('sync'); if (el) el.textContent = t; };
+function queueSync() { clearTimeout(timer); timer = setTimeout(sync, 800); }
+async function api(path, body) {
+  const s = prefs.sync;
+  const res = await fetch(`https://firestore.googleapis.com/v1/projects/${s.project}/databases/(default)/documents${path}?key=${encodeURIComponent(s.apiKey)}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(res.status === 403 ? 'Sync blocked: check Firestore rules' : res.status === 404 ? 'Sync: database not found' : 'Sync error ' + res.status);
+  return res.json();
+}
+async function sync() {
+  if (!prefs.sync) return setStatus('Saved on this phone only');
+  if (running) { again = true; return; }
+  if (!navigator.onLine) return setStatus('Waiting for internet');
+  running = true; setStatus('Syncing…');
+  try {
+    const cfg = prefs.sync, key = await aes(), root = `/vaults/${cfg.vault}`;
+    let changed = false, more = true;
+    while (more) {                                   // 1. receive what changed
+      const q = { from: [{ collectionId: 'items' }], orderBy: [{ field: { fieldPath: 's' }, direction: 'ASCENDING' }], limit: 300 };
+      if (prefs.since) q.where = { fieldFilter: { field: { fieldPath: 's' }, op: 'GREATER_THAN_OR_EQUAL', value: { timestampValue: prefs.since } } };
+      const docs = (await api(root + ':runQuery', { structuredQuery: q })).filter((r) => r.document);
+      const before = prefs.since;
+      for (const { document: d } of docs) {
+        const id = d.name.split('/').pop();
+        let r; try { r = await open_(key, id, d.fields.d.stringValue); } catch { continue; }
+        const mine = db.rec[id];
+        if (r.id === id && (!mine || r.u > mine.u)) { db.rec[id] = r; delete db.dirty[id]; changed = true; }
+        prefs.since = d.fields.s.timestampValue;
+      }
+      more = docs.length === 300 && prefs.since !== before;
+    }
+    const ids = Object.keys(db.dirty);               // 2. send our changes
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100).map((id) => db.rec[id]).map((r) => ({ id: r.id, u: r.u, r }));
+      const writes = await Promise.all(batch.map(async ({ id, r }) => ({
+        update: { name: `projects/${cfg.project}/databases/(default)/documents${root}/items/${id}`, fields: { d: { stringValue: await seal(key, r) } } },
+        updateTransforms: [{ fieldPath: 's', setToServerValue: 'REQUEST_TIME' }] })));
+      await api(':commit', { writes });
+      batch.forEach(({ id, u }) => { if (db.rec[id].u === u) delete db.dirty[id]; });
+    }
+    persist(); setStatus('Synced ✓');
+    if (changed && !document.activeElement?.matches('input,textarea')) render();
+  } catch (e) { persist(); setStatus(e.message.startsWith('Sync') ? e.message : 'Waiting for internet'); }
+  running = false;
+  if (again) { again = false; queueSync(); }
+}
+
+/* ---------- screens ---------- */
+const ui = { tab: 'add', month: today().slice(0, 7), type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
+const blank = () => ({ id: null, amount: '', cat: null, sub: null, note: '', date: today(), who: names()[prefs.me] });
+let form = blank();
+
+const monthBar = () => { const [y, m] = ui.month.split('-'); return `<div class="row card" style="padding:0"><button class="plain" data-a="month" data-v="-1" aria-label="Previous month" style="width:56px">‹</button><strong class="grow" style="text-align:center">${MONTHS[m - 1]} ${y}</strong><button class="plain" data-a="month" data-v="1" aria-label="Next month" style="width:56px">›</button></div>`; };
+const choice = (action, v, label, sel, cls = 'on') => `<button data-a="${action}" data-v="${esc(v)}" class="${sel ? cls : ''}" aria-pressed="${!!sel}">${esc(label)}</button>`;
+
+const screens = {
+  add() {
+    const list = cats(), cat = list.find((c) => c.id === form.cat) || list[0], subs = liveSubs(cat), sub = subs.find((s) => s.id === form.sub) || subs[0];
+    form.cat = cat?.id || null; form.sub = sub?.id || null;
+    return `<h1>${form.id ? 'Edit expense' : 'Add expense'}</h1>
+<label class="card">Amount (Rp)<input id="amount" data-f="amount" inputmode="numeric" placeholder="0" value="${esc(form.amount)}"></label>
+<h2>Category</h2><div class="wrap">${list.map((c) => choice('cat', c.id, c.name || 'Unnamed', c === cat)).join('')}</div>
+<h2>Sub-category</h2><div class="wrap">${subs.map((s) => choice('sub', s.id, s.name || 'Unnamed', s === sub)).join('') || '<p class="muted">None yet. Add one in Setting.</p>'}</div>
+<label>Date<input type="date" data-f="date" value="${esc(form.date)}"></label>
+<h2>Paid by</h2><div class="wrap">${names().map((n) => choice('who', n, n, n === form.who)).join('')}</div>
+<label>Note (optional)<input data-f="note" maxlength="200" value="${esc(form.note)}"></label>
+<p class="muted" role="status">${esc(ui.msg)}</p>
+<button class="primary" data-a="save">${form.id ? 'Update' : 'Save'}</button>${form.id ? '<button data-a="cancel">Cancel</button>' : ''}`;
+  },
+  summary() {
+    const items = all('e').filter((x) => x.date.startsWith(ui.month)).map((x) => ({ ...x, ...info(x) }))
+      .filter((x) => ui.type === 'Total' || (ui.type === 'Fixed') === x.fixed);
+    const total = items.reduce((a, x) => a + x.amount, 0), groups = {};
+    items.forEach((x) => { const g = groups[x.key] ||= { key: x.key, name: x.cat, color: x.color, value: 0, subs: {} }; g.value += x.amount; g.subs[x.sub] = (g.subs[x.sub] || 0) + x.amount; });
+    const rows = Object.values(groups).sort((a, b) => b.value - a.value);
+    let at = 0; const stops = rows.map((g) => `${g.color} ${at}% ${at += g.value / total * 100}%`);
+    return `<h1>Summary</h1>${monthBar()}<div class="seg">${['Total','Fixed','Variable'].map((t) => choice('type', t, t, t === ui.type, 'sel')).join('')}</div>
+<div class="card" style="text-align:center"><div class="pie" role="img" aria-label="Spending by category" style="background:${total ? `conic-gradient(${stops.join(',')})` : '#E6EAE7'}"></div>
+<p class="muted">${ui.type === 'Total' ? 'Total spent' : ui.type + ' cost'}</p><strong style="font-size:22px">${rp(total)}</strong></div>
+${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" style="width:100%" data-a="open" data-v="${esc(g.key)}"><span class="dot" style="background:${g.color}"></span><span class="grow" style="text-align:left">${esc(g.name)} · ${Math.round(g.value / total * 100)}%</span><b>${rp(g.value)}</b></button>${ui.open === g.key ? Object.entries(g.subs).map(([n, v]) => `<div class="row muted" style="padding:5px 0 5px 28px"><span class="grow">${esc(n)}</span><span>${rp(v)}</span></div>`).join('') : ''}`).join('')}</div>` : '<p class="muted">No expenses for this selection.</p>'}`;
+  },
+  history() {
+    const list = all('e').filter((x) => x.date.startsWith(ui.month)).map((x) => ({ ...x, ...info(x) }))
+      .filter((x) => ui.filter === null || x.key === ui.filter).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+    const days = {}; list.forEach((x) => (days[x.date] ||= []).push(x));
+    return `<h1>History</h1>${monthBar()}
+<div class="pills">${choice('filter', 'all', 'All', ui.filter === null, 'sel')}${cats().map((c) => choice('filter', c.id, c.name || 'Unnamed', ui.filter === c.id, 'sel')).join('')}</div>
+<button class="row" data-a="details" role="switch" aria-checked="${ui.details}" style="border:0"><span class="grow" style="text-align:left">Show details</span><b>${ui.details ? 'On' : 'Off'}</b></button>
+${Object.entries(days).map(([d, rows]) => `<h2>${Number(d.slice(8))} ${MONTHS[d.slice(5, 7) - 1]}</h2><div class="card">${rows.map((x) => `<div class="row"><span class="dot" style="background:${x.color}"></span><button class="plain row grow" data-a="edit" data-v="${esc(x.id)}" style="text-align:left"><span class="grow">${esc(x.sub)}${ui.details ? `<br><span class="muted">${esc(x.cat)} · ${esc(x.who)} · ${x.fixed ? 'Fixed' : 'Variable'}${x.note ? '<br>Note: ' + esc(x.note) : ''}</span>` : ''}</span><b>${rp(x.amount)}</b></button><button class="plain red" data-a="del" data-v="${esc(x.id)}" aria-label="Delete entry">×</button></div>`).join('')}</div>`).join('') || '<p class="muted">No expenses for this selection.</p>'}
+<p class="muted">Tap an entry to edit it.</p>`;
+  },
+  setting() {
+    return `<h1>Setting</h1>
+<div class="card"><h2>Sync between phones</h2><p class="muted" id="sync">${esc(status)}</p>
+${prefs.sync ? `<div class="wrap" style="margin-top:8px"><button data-a="syncnow">Sync now</button><button data-a="code">Copy setup code</button><button class="red" data-a="off">Turn off</button></div>`
+: `<label>Firebase config or setup code<textarea id="config" rows="4" autocomplete="off"></textarea></label><label>Passphrase (same on both phones, 16+ characters)<input id="pass" type="password" autocomplete="off"></label><button class="primary" data-a="on" style="margin-top:8px;width:100%">Turn on sync</button>`}</div>
+<div class="card"><h2>Names</h2>${names().map((n, i) => `<div class="row" style="margin-top:6px"><input data-c="name" data-i="${i}" aria-label="Person ${i + 1}" maxlength="20" value="${esc(n)}">${choice('me', i, prefs.me === i ? 'This phone ✓' : 'This phone', prefs.me === i)}</div>`).join('')}</div>
+<div class="card"><h2>Backup</h2><p class="muted">The backup file is not encrypted. Keep it private.</p><div class="wrap" style="margin-top:8px"><button data-a="export">Export</button><button data-a="import">Import</button></div><input type="file" id="file" accept=".json,application/json" hidden></div>
+<h2>Categories and sub-categories</h2><div class="card">${cats().map((c) => `<div class="row"><button class="plain" data-a="recolor" data-v="${esc(c.id)}" aria-label="Change colour"><span class="dot" style="display:block;width:22px;height:22px;border-radius:11px;background:${color(c.color)}"></span></button><input data-c="cat" data-i="${esc(c.id)}" aria-label="Category name" maxlength="30" value="${esc(c.name)}" style="font-weight:700"><button class="plain" data-a="expand" data-v="${esc(c.id)}" aria-label="Show sub-categories">${ui.setOpen === c.id ? '▾' : '▸'}</button><button class="plain red" data-a="delcat" data-v="${esc(c.id)}">Delete</button></div>
+${ui.setOpen === c.id ? liveSubs(c).map((s) => `<div class="row" style="padding:4px 0 0 24px"><input data-c="sub" data-i="${esc(c.id)}" data-s="${esc(s.id)}" aria-label="Sub-category name" maxlength="30" value="${esc(s.name)}"><button data-a="flip" data-v="${esc(s.id)}" style="padding:0 8px;font-size:12px">${s.fixed ? 'Fixed' : 'Variable'}</button><button class="plain red" data-a="delsub" data-v="${esc(s.id)}">Delete</button></div>`).join('') + `<button class="plain" data-a="addsub" style="margin-left:24px"><b>+ Add sub-category</b></button>` : ''}`).join('')}</div>
+<button data-a="addcat">+ Add category</button>`;
+  }
+};
+function render() {
+  $('view').innerHTML = screens[ui.tab]();
+  $('nav').innerHTML = [['add','Add expense'],['summary','Summary'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}">${n}</button>`).join('');
+}
+
+/* ---------- actions ---------- */
+const editCat = (id, fn) => { const c = structuredClone(db.rec[id]); fn(c); put(c); };
+const editSub = (id, fn) => editCat(ui.setOpen, (c) => fn(c.subs.find((s) => s.id === id)));
+const actions = {
+  tab: (v) => { ui.tab = v; ui.msg = ''; window.scrollTo(0, 0); },
+  cat: (v) => { form.cat = v; form.sub = null; }, sub: (v) => { form.sub = v; }, who: (v) => { form.who = v; },
+  save() {
+    const amount = Number(form.amount.replace(/\D/g, ''));
+    if (!amount) { ui.msg = 'Enter an amount first.'; return; }
+    if (!form.date) { ui.msg = 'Choose a date.'; return; }
+    const editing = !!form.id;
+    put({ id: form.id || uid(), k: 'e', amount, cat: form.cat, sub: form.sub, note: form.note.trim(), date: form.date, who: form.who });
+    ui.month = form.date.slice(0, 7); ui.filter = null; form = blank(); ui.msg = 'Saved ✓'; if (editing) ui.tab = 'history';
+  },
+  cancel() { form = blank(); ui.tab = 'history'; },
+  edit(id) { const x = db.rec[id]; form = { ...x, amount: x.amount.toLocaleString('id-ID') }; ui.tab = 'add'; ui.msg = ''; window.scrollTo(0, 0); },
+  del(id) { if (confirm('Delete this expense?')) { put({ ...db.rec[id], del: true }); if (form.id === id) form = blank(); } },
+  month(v) { const [y, m] = ui.month.split('-').map(Number); ui.month = new Date(Date.UTC(y, m - 1 + Number(v), 1)).toISOString().slice(0, 7); ui.open = null; },
+  type: (v) => { ui.type = v; }, open: (v) => { ui.open = ui.open === v ? null : v; },
+  filter: (v) => { ui.filter = v === 'all' ? null : v; }, details: () => { ui.details = !ui.details; },
+  me: (v) => { prefs.me = Number(v); form.who = names()[prefs.me]; persist(); },
+  expand: (v) => { ui.setOpen = ui.setOpen === v ? null : v; },
+  recolor: (v) => editCat(v, (c) => { c.color = (c.color + 1) % PALETTE.length; }),
+  flip: (v) => editSub(v, (s) => { s.fixed = !s.fixed; }),
+  delsub: (v) => { if (confirm('Delete this sub-category?')) editSub(v, (s) => { s.del = true; }); },
+  delcat: (v) => { if (confirm('Delete this category? Its expenses will show as "Other".')) editCat(v, (c) => { c.del = true; }); },
+  addsub: () => editCat(ui.setOpen, (c) => c.subs.push({ id: 's-' + uid(), name: 'New sub-category', fixed: false })),
+  addcat() {
+    const used = new Set(cats().map((c) => c.color)); let i = 0; while (used.has(i)) i++;
+    const id = 'c-' + uid(); put({ id, k: 'c', name: 'New category', color: i, order: Date.now(), subs: [] }); ui.setOpen = id;
+  },
+  async on() {
+    let text = $('config').value.trim(); const pass = $('pass').value.trim();
+    if (text.startsWith('EXP1.')) try { text = atob(text.slice(5)); } catch {}
+    const get = (k) => text.match(new RegExp(k + `["']?\\s*:\\s*["']([^"']+)["']`))?.[1];
+    const apiKey = get('apiKey'), project = get('projectId');
+    if (!apiKey || !/^[a-z0-9-]+$/.test(project || '')) return alert('Paste the whole Firebase config. It must contain apiKey and projectId.');
+    if (pass.length < 16) return alert('Use a passphrase of at least 16 characters, such as 4 or more random words.');
+    setStatus('Preparing encryption…');
+    prefs.sync = { apiKey, project, ...await derive(pass, project) }; prefs.since = null;
+    Object.values(db.rec).forEach((r) => { if (r.u > 0) db.dirty[r.id] = 1; });
+    persist(); render(); sync();
+  },
+  off() { if (confirm('Stop syncing on this phone? Your data stays here.')) { prefs.sync = null; prefs.since = null; persist(); setStatus('Saved on this phone only'); } },
+  syncnow: () => { sync(); },
+  async code() {
+    const code = 'EXP1.' + btoa(JSON.stringify({ apiKey: prefs.sync.apiKey, projectId: prefs.sync.project }));
+    try { await navigator.clipboard.writeText(code); alert('Copied. Send it to the other phone. The passphrase is not included.'); } catch { prompt('Copy this code:', code); }
+  },
+  async export() {
+    const file = new File([JSON.stringify({ app: 'expenses', rec: db.rec })], `expenses-backup-${today()}.json`, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+  },
+  import: () => $('file').click()
+};
+function importData(data) {
+  if (data?.app !== 'expenses') throw new Error('not a backup');
+  let n = 0;
+  for (const r of Object.values(data.rec)) {
+    const valid = r && typeof r.id === 'string' && /^[\w-]+$/.test(r.id) && (r.k === 'e' ? Number.isFinite(r.amount) && typeof r.date === 'string'
+      : r.k === 'c' ? Array.isArray(r.subs) && Number.isInteger(r.color) : r.k === 'p' && Array.isArray(r.names));
+    if (valid && (!db.rec[r.id] || r.u > db.rec[r.id].u)) { db.rec[r.id] = r; db.dirty[r.id] = 1; n++; }
+  }
+  persist(); queueSync(); return n;
+}
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-a]'); if (!b) return;
+  const a = b.dataset.a;
+  await actions[a](b.dataset.v);
+  if (!['on', 'import', 'export', 'code', 'syncnow'].includes(a)) render();
+});
+document.addEventListener('input', (e) => {
+  const f = e.target.dataset.f; if (!f) return;
+  if (f === 'amount') { const d = e.target.value.replace(/\D/g, '').slice(0, 12); e.target.value = d ? Number(d).toLocaleString('id-ID') : ''; }
+  form[f] = e.target.value;
+});
+document.addEventListener('change', async (e) => {
+  const t = e.target, v = t.value.trim();
+  if (t.id === 'file' && t.files[0]) {
+    try { alert(`Imported ${importData(JSON.parse(await t.files[0].text()))} items.`); } catch { alert('This is not a valid backup file.'); }
+    return render();
+  }
+  if (t.dataset.c === 'cat') editCat(t.dataset.i, (c) => { c.name = v; });
+  if (t.dataset.c === 'sub') editCat(t.dataset.i, (c) => { c.subs.find((s) => s.id === t.dataset.s).name = v; });
+  if (t.dataset.c === 'name') {
+    const p = structuredClone(db.rec.people), i = Number(t.dataset.i), old = p.names[i];
+    if (!v || p.names[1 - i] === v) { t.value = old; return; }
+    p.names[i] = v; put(p); if (form.who === old) form.who = v;
+  }
+});
+addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+setInterval(() => { if (!document.hidden) sync(); }, 30000);
+navigator.storage?.persist?.();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+render(); sync();

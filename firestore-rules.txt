@@ -1,0 +1,14 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Only someone who knows the passphrase can work out the vault name.
+    match /vaults/{vault}/items/{item} {
+      allow read: if vault.matches('[0-9a-f]{64}');
+      allow create, update: if vault.matches('[0-9a-f]{64}')
+        && request.resource.data.keys().hasOnly(['d', 's'])
+        && request.resource.data.d is string
+        && request.resource.data.d.size() < 20000
+        && request.resource.data.s == request.time;
+    }
+  }
+}

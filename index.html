@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0F6B50">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Expenses">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Expenses</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#F4F6F3;color:#16201C;font:15px system-ui,sans-serif}
+main{max-width:480px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 18px) 18px calc(env(safe-area-inset-bottom) + 96px);display:flex;flex-direction:column;gap:12px}
+h1{margin:0;font-size:22px}h2{margin:6px 0 0;font-size:15px}
+button,input,textarea{font:inherit;color:inherit}button{cursor:pointer;min-height:44px;border:1px solid #D5DBD7;border-radius:14px;background:#fff;padding:0 14px}
+input,textarea{width:100%;min-height:44px;border:1px solid #D5DBD7;border-radius:12px;padding:8px 12px;background:#fff}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#56615C}label input{font-size:16px;color:#16201C}
+.card{background:#fff;border-radius:16px;padding:10px 14px}.muted{font-size:13px;color:#56615C;margin:0}
+.wrap{display:flex;flex-wrap:wrap;gap:8px}.on{border:2px solid #0F6B50;background:#E2F0EA}
+.primary{background:#0F6B50;border-color:#0F6B50;color:#fff;font-weight:700;min-height:52px}
+.row{display:flex;align-items:center;gap:8px}.grow{flex:1;min-width:0}.plain{border:0;background:none;padding:0 6px}.red{color:#B3261E}
+.dot{flex:none;width:14px;height:14px;border-radius:7px}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;background:#E6EAE7;border-radius:14px;padding:4px}.seg button{border:0;background:none}.seg .sel{background:#fff;font-weight:700}
+.pills{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none}.pills button{flex:none;border-radius:22px;white-space:nowrap}.pills .sel{background:#0F6B50;color:#fff}
+.pie{width:200px;height:200px;border-radius:50%;margin:6px auto}
+#amount{font-size:32px;font-weight:700;border:0;padding:0}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#fff;border-top:1px solid #E6EAE7;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;height:68px;border:0;border-top:3px solid transparent;border-radius:0;font-size:13px;color:#56615C}nav .sel{border-top-color:#0F6B50;color:#0F6B50;font-weight:700}
+</style>
+</head>
+<body>
+<main id="view"></main>
+<nav id="nav"></nav>
+<script src="app.js"></script>
+</body>
+</html>
