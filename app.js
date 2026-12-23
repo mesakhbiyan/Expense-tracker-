@@ -264,6 +264,7 @@ let form = blank();
 const monthBar = () => { const [y, m] = ui.month.split('-'); return `<div class="row card" style="padding:0"><button class="plain" data-a="month" data-v="-1" aria-label="Previous month" style="width:56px">‹</button><strong class="grow" style="text-align:center">${MONTHS[m - 1]} ${y}</strong><button class="plain" data-a="month" data-v="1" aria-label="Next month" style="width:56px">›</button></div>`; };
 const choice = (action, v, label, sel, cls = 'on') => `<button data-a="${action}" data-v="${esc(v)}" class="${sel ? cls : ''}" aria-pressed="${!!sel}">${esc(label)}</button>`;
 
+const REDS = [['#B00020','#fff'],['#D32F2F','#fff'],['#EF5350','#16201C'],['#F58A87','#16201C'],['#FAC0BE','#16201C']];   // highest first
 const screens = {
   add() {
     if (ui.scan) return reviewScreen();
@@ -308,6 +309,22 @@ const screens = {
 <p class="muted">${ui.type === 'Total' ? 'Total spent' : ui.type + ' cost'}</p><strong style="font-size:22px">${rp(total)}</strong></div>
 ${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" style="width:100%" data-a="open" data-v="${esc(g.key)}"><span class="dot" style="background:${g.color}"></span><span class="grow" style="text-align:left">${esc(g.name)} · ${Math.round(g.value / total * 100)}%</span><b>${rp(g.value)}</b></button>${ui.open === g.key ? Object.entries(g.subs).map(([n, v]) => `<div class="row muted" style="padding:5px 0 5px 28px"><span class="grow">${esc(n)}</span><span>${rp(v)}</span></div>`).join('') : ''}`).join('')}</div>` : '<p class="muted">No expenses for this selection.</p>'}`;
   },
+  heatmap() {
+    const [y, m] = ui.month.split('-').map(Number), days = {};
+    all('e').filter((x) => x.date.startsWith(ui.month)).forEach((x) => { const d = +x.date.slice(8); days[d] = (days[d] || 0) + x.amount; });
+    const top = Object.entries(days).map(([d, v]) => ({ d: +d, v })).sort((a, b) => b.v - a.v || a.d - b.d).slice(0, 5);
+    const shade = (v) => REDS[top.filter((t) => t.v > v).length];          // equal amounts get the same red
+    const short = (v) => v >= 1e6 ? +(v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? Math.round(v / 1e3) + 'k' : String(v);
+    const style = (d) => { if (!top.some((t) => t.d === d)) return 'background:#fff;color:#16201C'; const [bg, fg] = shade(days[d]); return `background:${bg};color:${fg}`; };
+    const blanks = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7, length = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    let cells = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((n) => `<span class="muted" style="text-align:center;font-size:11px">${n}</span>`).join('') + '<span></span>'.repeat(blanks);
+    for (let d = 1; d <= length; d++) cells += `<div class="day" style="${style(d)}" aria-label="${d} ${MONTHS[m - 1]}: ${rp(days[d] || 0)}"><b>${d}</b><small>${days[d] ? short(days[d]) : ''}</small></div>`;
+    return `<h1>Heatmap</h1>${monthBar()}
+<div class="card row"><span class="grow">Total spent</span><b>${rp(Object.values(days).reduce((a, v) => a + v, 0))}</b></div>
+<div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px">${cells}</div>
+<h2>Top 5 spending days</h2>
+${top.length ? `<div class="card">${top.map((t, i) => `<div class="row" style="padding:5px 0"><span class="dot" style="background:${shade(t.v)[0]}"></span><span class="grow">${i + 1}. ${t.d} ${MONTHS[m - 1]}</span><b>${rp(t.v)}</b></div>`).join('')}</div>` : '<p class="muted">No expenses this month.</p>'}`;
+  },
   history() {
     const list = [...all('e').map((x) => ({ ...x, ...info(x) })), ...all('i').map((x) => ({ ...x, ...incomeInfo(x) }))].filter((x) => x.date.startsWith(ui.month))
       .filter((x) => ui.filter === null || x.key === ui.filter).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
@@ -331,9 +348,10 @@ ${ui.setOpen === c.id ? liveSubs(c).map((s) => `<div class="row" style="padding:
 <button data-a="addcat">+ Add category</button>`;
   }
 };
+document.head.insertAdjacentHTML('beforeend', '<style>.day{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:50px;border-radius:10px;font-size:13px}.day small{font-size:10px;min-height:13px}</style>');
 function render() {
   $('view').innerHTML = screens[ui.tab]();
-  $('nav').innerHTML = [['add','Add'],['summary','Summary'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}">${n}</button>`).join('');
+  $('nav').innerHTML = [['add','+'],['summary','Summary'],['heatmap','Heatmap'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}"${k === 'add' ? ' aria-label="Add" style="font-size:30px;font-weight:700"' : ''}>${n}</button>`).join('');
 }
 
 /* ---------- actions ---------- */
