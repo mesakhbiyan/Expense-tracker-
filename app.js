@@ -300,6 +300,8 @@ const screens = {
       .filter((x) => ui.type === 'Total' || (ui.type === 'Fixed') === x.fixed);
     const total = items.reduce((a, x) => a + x.amount, 0), groups = {};
     items.forEach((x) => { const g = groups[x.key] ||= { key: x.key, name: x.cat, color: x.color, value: 0, subs: {} }; g.value += x.amount; g.subs[x.sub] = (g.subs[x.sub] || 0) + x.amount; });
+    const pct = (v, of) => of ? Math.round(v / of * 100) + '%' : '–';
+    const shares = (v) => `<span class="pc">${pct(v, spent)}</span><span class="pc">${pct(v, income)}</span>`;   // against the whole month
     const rows = Object.values(groups).sort((a, b) => b.value - a.value);
     let at = 0; const stops = rows.map((g) => `${g.color} ${at}% ${at += g.value / total * 100}%`);
     const sumOf = (k) => all(k).filter((x) => x.date.startsWith(ui.month)).reduce((a, x) => a + x.amount, 0);
@@ -309,7 +311,7 @@ const screens = {
     return `<h1>Summary</h1>${monthBar()}${balance}<h2>Expense chart</h2><div class="seg">${['Total','Fixed','Variable'].map((t) => choice('type', t, t, t === ui.type, 'sel')).join('')}</div>
 <div class="card" style="text-align:center"><div class="pie" role="img" aria-label="Spending by category" style="background:${total ? `conic-gradient(${stops.join(',')})` : '#E6EAE7'}"></div>
 <p class="muted">${ui.type === 'Total' ? 'Total spent' : ui.type + ' cost'}</p><strong style="font-size:22px">${rp(total)}</strong></div>
-${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" style="width:100%" data-a="open" data-v="${esc(g.key)}"><span class="dot" style="background:${g.color}"></span><span class="grow" style="text-align:left">${esc(g.name)} · ${Math.round(g.value / total * 100)}%</span><b>${rp(g.value)}</b></button>${ui.open === g.key ? Object.entries(g.subs).map(([n, v]) => `<div class="row muted" style="padding:5px 0 5px 28px"><span class="grow">${esc(n)}</span><span>${rp(v)}</span></div>`).join('') : ''}`).join('')}</div>` : '<p class="muted">No expenses for this selection.</p>'}`;
+${rows.length ? `<div class="card"><div class="row muted" style="justify-content:flex-end;font-size:11px;text-align:right"><span class="grow"></span><span class="pc">% of<br>expense</span><span class="pc">% of<br>income</span></div>${rows.map((g) => `<button class="plain row" style="width:100%" data-a="open" data-v="${esc(g.key)}"><span class="dot" style="background:${g.color}"></span><span class="grow" style="text-align:left">${esc(g.name)}<br><b>${rp(g.value)}</b></span>${shares(g.value)}</button>${ui.open === g.key ? Object.entries(g.subs).map(([n, v]) => `<div class="row muted" style="padding:5px 0 5px 28px"><span class="grow">${esc(n)}<br>${rp(v)}</span>${shares(v)}</div>`).join('') : ''}`).join('')}</div>` : '<p class="muted">No expenses for this selection.</p>'}`;
   },
   heatmap() {
     const [y, m] = ui.month.split('-').map(Number), days = {};
@@ -319,23 +321,23 @@ ${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" 
     const short = (v) => { const n = Math.abs(v), t = n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); return (v > 0 ? '+' : v < 0 ? '−' : '') + t; };
     const signed = (v) => (v > 0 ? '+ ' : v < 0 ? '− ' : '') + rp(Math.abs(v));
     const date = (d) => `${ui.month}-${String(d).padStart(2, '0')}`;
-    // Fill: soft red if the day spent more, soft green if it earned more. Border: top 5 spending days.
+    // Top 5 spending days get solid red (darker means higher); other days soft green or red by income vs expense.
     const style = (d) => { const v = days[d], gap = v ? v.i - v.e : 0;
-      const bg = date(d) > today() ? '#fff' : gap < 0 ? '#FAD4D4' : gap > 0 ? '#D3EFDA' : PAST;
-      return `background:${bg};color:#16201C;border-color:${top.some((t) => t.d === d) ? shade(days[d].e)[0] : 'transparent'};box-shadow:${ui.day === date(d) ? '0 0 0 2px #16201C' : 'none'}`; };
+      const [bg, fg] = top.some((t) => t.d === d) ? shade(v.e) : [date(d) > today() ? '#fff' : gap < 0 ? '#FAD4D4' : gap > 0 ? '#D3EFDA' : PAST, '#16201C'];
+      return `background:${bg};color:${fg};box-shadow:${ui.day === date(d) ? '0 0 0 2px #16201C' : 'none'}`; };
     const blanks = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7, length = new Date(Date.UTC(y, m, 0)).getUTCDate();
     let cells = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((n) => `<span class="muted" style="text-align:center;font-size:11px">${n}</span>`).join('') + '<span></span>'.repeat(blanks);
     for (let d = 1; d <= length; d++) { const gap = days[d] ? days[d].i - days[d].e : null;
       cells += `<button class="day" data-a="day" data-v="${date(d)}" style="${style(d)}" aria-pressed="${ui.day === date(d)}" aria-label="${d} ${MONTHS[m - 1]}${gap === null ? '' : ': ' + signed(gap)}"><b>${d}</b><small>${gap === null ? '' : short(gap)}</small></button>`; }
     const line = (label, value, extra = '') => `<div class="row" style="padding:4px 0;${extra}"><span class="grow">${label}</span><b>${value}</b></div>`;
     const summary = (title, v) => `<h2>${title}</h2><div class="card">${line('Income', rp(v.i))}${line('Expense', rp(v.e))}${line('Gap', signed(v.i - v.e), `border-top:1px solid #E6EAE7;margin-top:4px;padding-top:8px;color:${v.i < v.e ? '#B3261E' : INCOME}`)}</div>`;
-    const month = Object.values(days).reduce((t, v) => ({ i: t.i + v.i, e: t.e + v.e }), { i: 0, e: 0 });
     const picked = ui.day?.startsWith(ui.month) ? +ui.day.slice(8) : null;
+    const detail = (title, list, isIncome) => list.length ? `<h2>${title}</h2><div class="card">${list.map((x) => { const i = isIncome ? incomeInfo(x) : info(x);
+      return `<div class="row" style="padding:6px 0"><span class="dot" style="background:${i.color}"></span><span class="grow">${esc(i.sub)}<br><span class="muted">${isIncome ? '' : esc(i.cat) + ' · '}${esc(x.who)}${x.note ? ' · ' + esc(x.note) : ''}</span></span><b${isIncome ? ` style="color:${INCOME}"` : ''}>${isIncome ? '+ ' : ''}${rp(x.amount)}</b></div>`; }).join('')}</div>` : '';
+    const onDay = (k) => all(k).filter((x) => x.date === ui.day).sort((a, b) => b.amount - a.amount);
     return `<h1>Heatmap</h1>${monthBar()}
 <div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px">${cells}</div>
-<p class="muted">Numbers are income − expense. Green: more income. Red: more expense. A red border marks the top 5 spending days; darker means higher.</p>
-${picked ? summary(`${picked} ${MONTHS[m - 1]}`, days[picked] || { i: 0, e: 0 }) : '<p class="muted">Tap a date to see its summary.</p>'}
-${summary('Whole month', month)}`;
+${picked ? summary(`${picked} ${MONTHS[m - 1]}`, days[picked] || { i: 0, e: 0 }) + detail('Income', onDay('i'), true) + detail('Expense', onDay('e'), false) : ''}`;
   },
   history() {
     const list = [...all('e').map((x) => ({ ...x, ...info(x) })), ...all('i').map((x) => ({ ...x, ...incomeInfo(x) }))].filter((x) => x.date.startsWith(ui.month))
@@ -360,7 +362,7 @@ ${ui.setOpen === c.id ? liveSubs(c).map((s) => `<div class="row" style="padding:
 <button data-a="addcat">+ Add category</button>`;
   }
 };
-document.head.insertAdjacentHTML('beforeend', '<style>.day{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:50px;min-width:0;padding:0;border:3px solid transparent;border-radius:10px;font-size:13px}.day small{font-size:10px;min-height:13px}</style>');
+document.head.insertAdjacentHTML('beforeend', '<style>.day{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:50px;min-width:0;padding:0;border:3px solid transparent;border-radius:10px;font-size:13px}.day small{font-size:10px;min-height:13px}.pc{flex:none;width:52px;text-align:right}</style>');
 function render() {
   $('view').innerHTML = screens[ui.tab]();
   $('nav').innerHTML = [['add','+'],['summary','Summary'],['history','History'],['heatmap','Heatmap'],['setting','Setting']].filter(([k]) => k !== 'heatmap' || ui.tab === k || hasEntries(ui.month)).map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}"${k === 'add' ? ' aria-label="Add" style="font-size:30px;font-weight:700"' : ''}>${n}</button>`).join('');
