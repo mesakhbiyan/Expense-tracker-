@@ -257,13 +257,15 @@ function saveScan() {
 }
 
 /* ---------- screens ---------- */
-const ui = { tab: 'add', month: today().slice(0, 7), kind: 'e', source: null, scan: null, type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
+const ui = { tab: 'add', month: today().slice(0, 7), kind: 'e', source: null, scan: null, day: null, type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
 const blank = () => ({ id: null, amount: '', cat: null, sub: null, note: '', date: today(), who: names()[prefs.me] });
 let form = blank();
 
 const monthBar = () => { const [y, m] = ui.month.split('-'); return `<div class="row card" style="padding:0"><button class="plain" data-a="month" data-v="-1" aria-label="Previous month" style="width:56px">‹</button><strong class="grow" style="text-align:center">${MONTHS[m - 1]} ${y}</strong><button class="plain" data-a="month" data-v="1" aria-label="Next month" style="width:56px">›</button></div>`; };
 const choice = (action, v, label, sel, cls = 'on') => `<button data-a="${action}" data-v="${esc(v)}" class="${sel ? cls : ''}" aria-pressed="${!!sel}">${esc(label)}</button>`;
 
+const PAST = '#DCE8F6';   // soft colour for days that have passed
+const hasEntries = (month) => [...all('e'), ...all('i')].some((x) => x.date.startsWith(month));
 const REDS = [['#B00020','#fff'],['#D32F2F','#fff'],['#EF5350','#16201C'],['#F58A87','#16201C'],['#FAC0BE','#16201C']];   // highest first
 const screens = {
   add() {
@@ -311,19 +313,29 @@ ${rows.length ? `<div class="card">${rows.map((g) => `<button class="plain row" 
   },
   heatmap() {
     const [y, m] = ui.month.split('-').map(Number), days = {};
-    all('e').filter((x) => x.date.startsWith(ui.month)).forEach((x) => { const d = +x.date.slice(8); days[d] = (days[d] || 0) + x.amount; });
-    const top = Object.entries(days).map(([d, v]) => ({ d: +d, v })).sort((a, b) => b.v - a.v || a.d - b.d).slice(0, 5);
+    [...all('e'), ...all('i')].filter((x) => x.date.startsWith(ui.month)).forEach((x) => { const d = +x.date.slice(8), v = days[d] ||= { e: 0, i: 0 }; v[x.k] += x.amount; });
+    const top = Object.entries(days).map(([d, v]) => ({ d: +d, v: v.e })).filter((t) => t.v > 0).sort((a, b) => b.v - a.v || a.d - b.d).slice(0, 5);
     const shade = (v) => REDS[top.filter((t) => t.v > v).length];          // equal amounts get the same red
-    const short = (v) => v >= 1e6 ? +(v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? Math.round(v / 1e3) + 'k' : String(v);
-    const style = (d) => { if (!top.some((t) => t.d === d)) return 'background:#fff;color:#16201C'; const [bg, fg] = shade(days[d]); return `background:${bg};color:${fg}`; };
+    const short = (v) => { const n = Math.abs(v), t = n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); return (v > 0 ? '+' : v < 0 ? '−' : '') + t; };
+    const signed = (v) => (v > 0 ? '+ ' : v < 0 ? '− ' : '') + rp(Math.abs(v));
+    const date = (d) => `${ui.month}-${String(d).padStart(2, '0')}`;
+    // Fill: soft red if the day spent more, soft green if it earned more. Border: top 5 spending days.
+    const style = (d) => { const v = days[d], gap = v ? v.i - v.e : 0;
+      const bg = date(d) > today() ? '#fff' : gap < 0 ? '#FAD4D4' : gap > 0 ? '#D3EFDA' : PAST;
+      return `background:${bg};color:#16201C;border-color:${top.some((t) => t.d === d) ? shade(days[d].e)[0] : 'transparent'};box-shadow:${ui.day === date(d) ? '0 0 0 2px #16201C' : 'none'}`; };
     const blanks = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7, length = new Date(Date.UTC(y, m, 0)).getUTCDate();
     let cells = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((n) => `<span class="muted" style="text-align:center;font-size:11px">${n}</span>`).join('') + '<span></span>'.repeat(blanks);
-    for (let d = 1; d <= length; d++) cells += `<div class="day" style="${style(d)}" aria-label="${d} ${MONTHS[m - 1]}: ${rp(days[d] || 0)}"><b>${d}</b><small>${days[d] ? short(days[d]) : ''}</small></div>`;
+    for (let d = 1; d <= length; d++) { const gap = days[d] ? days[d].i - days[d].e : null;
+      cells += `<button class="day" data-a="day" data-v="${date(d)}" style="${style(d)}" aria-pressed="${ui.day === date(d)}" aria-label="${d} ${MONTHS[m - 1]}${gap === null ? '' : ': ' + signed(gap)}"><b>${d}</b><small>${gap === null ? '' : short(gap)}</small></button>`; }
+    const line = (label, value, extra = '') => `<div class="row" style="padding:4px 0;${extra}"><span class="grow">${label}</span><b>${value}</b></div>`;
+    const summary = (title, v) => `<h2>${title}</h2><div class="card">${line('Income', rp(v.i))}${line('Expense', rp(v.e))}${line('Gap', signed(v.i - v.e), `border-top:1px solid #E6EAE7;margin-top:4px;padding-top:8px;color:${v.i < v.e ? '#B3261E' : INCOME}`)}</div>`;
+    const month = Object.values(days).reduce((t, v) => ({ i: t.i + v.i, e: t.e + v.e }), { i: 0, e: 0 });
+    const picked = ui.day?.startsWith(ui.month) ? +ui.day.slice(8) : null;
     return `<h1>Heatmap</h1>${monthBar()}
-<div class="card row"><span class="grow">Total spent</span><b>${rp(Object.values(days).reduce((a, v) => a + v, 0))}</b></div>
 <div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px">${cells}</div>
-<h2>Top 5 spending days</h2>
-${top.length ? `<div class="card">${top.map((t, i) => `<div class="row" style="padding:5px 0"><span class="dot" style="background:${shade(t.v)[0]}"></span><span class="grow">${i + 1}. ${t.d} ${MONTHS[m - 1]}</span><b>${rp(t.v)}</b></div>`).join('')}</div>` : '<p class="muted">No expenses this month.</p>'}`;
+<p class="muted">Numbers are income − expense. Green: more income. Red: more expense. A red border marks the top 5 spending days; darker means higher.</p>
+${picked ? summary(`${picked} ${MONTHS[m - 1]}`, days[picked] || { i: 0, e: 0 }) : '<p class="muted">Tap a date to see its summary.</p>'}
+${summary('Whole month', month)}`;
   },
   history() {
     const list = [...all('e').map((x) => ({ ...x, ...info(x) })), ...all('i').map((x) => ({ ...x, ...incomeInfo(x) }))].filter((x) => x.date.startsWith(ui.month))
@@ -348,10 +360,10 @@ ${ui.setOpen === c.id ? liveSubs(c).map((s) => `<div class="row" style="padding:
 <button data-a="addcat">+ Add category</button>`;
   }
 };
-document.head.insertAdjacentHTML('beforeend', '<style>.day{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:50px;border-radius:10px;font-size:13px}.day small{font-size:10px;min-height:13px}</style>');
+document.head.insertAdjacentHTML('beforeend', '<style>.day{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:50px;min-width:0;padding:0;border:3px solid transparent;border-radius:10px;font-size:13px}.day small{font-size:10px;min-height:13px}</style>');
 function render() {
   $('view').innerHTML = screens[ui.tab]();
-  $('nav').innerHTML = [['add','+'],['summary','Summary'],['heatmap','Heatmap'],['history','History'],['setting','Setting']].map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}"${k === 'add' ? ' aria-label="Add" style="font-size:30px;font-weight:700"' : ''}>${n}</button>`).join('');
+  $('nav').innerHTML = [['add','+'],['summary','Summary'],['history','History'],['heatmap','Heatmap'],['setting','Setting']].filter(([k]) => k !== 'heatmap' || ui.tab === k || hasEntries(ui.month)).map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${ui.tab === k ? 'sel' : ''}"${k === 'add' ? ' aria-label="Add" style="font-size:30px;font-weight:700"' : ''}>${n}</button>`).join('');
 }
 
 /* ---------- actions ---------- */
@@ -379,7 +391,16 @@ const actions = {
   cancel() { form = blank(); ui.kind = 'e'; ui.tab = 'history'; },
   edit(id) { const x = db.rec[id]; ui.kind = x.k; if (x.k === 'i') ui.source = x.cat; form = { ...x, amount: x.amount.toLocaleString('id-ID') }; ui.tab = 'add'; ui.msg = ''; window.scrollTo(0, 0); },
   del(id) { if (confirm('Delete this expense?')) { put({ ...db.rec[id], del: true }); if (form.id === id) { form = blank(); ui.kind = 'e'; } } },
-  month(v) { const [y, m] = ui.month.split('-').map(Number); ui.month = new Date(Date.UTC(y, m - 1 + Number(v), 1)).toISOString().slice(0, 7); ui.open = null; },
+  month(v) {
+    const step = (from) => { const [y, m] = from.split('-').map(Number); return new Date(Date.UTC(y, m - 1 + Number(v), 1)).toISOString().slice(0, 7); };
+    let next = step(ui.month);
+    if (ui.tab === 'heatmap') {                     // the heatmap only visits months with entries
+      const months = [...all('e'), ...all('i')].map((x) => x.date.slice(0, 7)).filter((x) => Number(v) > 0 ? x > ui.month : x < ui.month).sort();
+      next = (Number(v) > 0 ? months[0] : months.pop()) || ui.month;
+    }
+    ui.month = next; ui.open = null; ui.day = null;
+  },
+  day: (v) => { ui.day = ui.day === v ? null : v; },
   type: (v) => { ui.type = v; }, open: (v) => { ui.open = ui.open === v ? null : v; },
   filter: (v) => { ui.filter = v === 'all' ? null : v; }, details: () => { ui.details = !ui.details; },
   me: (v) => { prefs.me = Number(v); form.who = names()[prefs.me]; persist(); },
