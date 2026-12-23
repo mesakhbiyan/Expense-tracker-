@@ -121,6 +121,7 @@ const MONEY = '\\d{1,3}(?:[.,]\\d{3})+';
 const num = (t) => Number(String(t).replace(/\D/g, ''));
 function parseReceipt(text) {
   const items = []; let discount = 0, total = 0, gross = 0, date = null, summary = false, pending = '';
+  const maybe = [];   // item-like lines without a readable total
   for (let line of text.split('\n')) {
     line = line.replace(/(\d)\s*([.,])\s*(\d{3})(?!\d)/g, '$1$2$3').replace(/[‘’'|_]/g, ' ').trim();
     if (/[A-Za-z].*\d\D*\s\d{1,3}\s?\d{3}\W*$/.test(line) && !/NPWP|RT |RW /i.test(line))
@@ -145,13 +146,17 @@ function parseReceipt(text) {
     if (/^\W*(GRAND ?TOTAL|TOTAL BELANJA|TOTAL BAYAR|TOTAL)\b(?!.*(ITEM|DISC|HEMAT))/.test(up) && value) { total = value; summary = true; continue; }
     if (/HARGA JUA/.test(up) && value) gross = value;
     if (/HARGA JUA|SUB ?TOTAL|TUNAI|KEMBALI|\bCASH\b|DEBIT|KREDIT|\bPPN\b|\bDPP\b|NPWP/.test(up)) { if (items.length) summary = true; continue; }
-    if (summary || !value) continue;
+    if (summary) continue;
+    const loose = line.match(/^\W*([A-Za-z].{3,}?)\s+(\d{1,2})\s+.*?(\d[\d.,]{2,})\W*$/);
+    if (loose && !value) { const unit = num(loose[3]), qty = +loose[2];
+      if (unit >= 500 && unit % 50 === 0 && qty) maybe.push({ name: loose[1].trim().slice(0, 40), amount: qty * unit }); }
+    if (!value) continue;
     const m = line.match(new RegExp(`^(.*?[A-Za-z].*?)\\s+(?:(\\d{1,3})\\s*[xX@]?\\s+(?:Rp\\.?\\s*)?(?:\\d[\\d.,]*)\\s+)?(?:Rp\\.?\\s*)?(${MONEY})\\W*$`));
     const noName = !m && line.match(new RegExp(`^\\W*\\d{1,2}\\s+\\d[\\d.,]{2,}\\s+(${MONEY})\\W*$`));
     if (m) items.push({ name: m[1].replace(/(\s+\d{1,2})?\s+\d{4,6}$/, '').trim().slice(0, 40), amount: num(m[3]) });
     else if (noName) items.push({ name: 'Unreadable item', amount: num(noName[1]) });
   }
-  return { items, discount, total, gross, date };
+  return { items, discount, total, gross, date, maybe };
 }
 let ocrLoading;
 function loadOcr() {
@@ -196,12 +201,15 @@ async function scan(file) {
       const found = parseReceipt(data.text), total = found.items.reduce((a, x) => a + x.amount, 0);
       // Best result: items add up to the receipt's own item total; otherwise the most items read.
       const miss = found.gross ? Math.abs(found.gross - total) : 1e12 - found.items.length;
-      reads.push(found.items);
+      reads.push(found.items, found.maybe);
       if (miss < best) { best = miss; r = found; sum = total; }
       if (miss === 0) break;
     }
     await worker.terminate();
-    if (r.gross && sum !== r.gross) { r.items = combine(r.items, reads, r.gross - sum); sum = r.items.reduce((a, x) => a + x.amount, 0); }
+    if (r.gross && sum < r.gross) r.items = combine(r.items, reads, r.gross - sum);
+    sum = r.items.reduce((a, x) => a + x.amount, 0);
+    // Whatever is still unread goes in as one line, so the total is never short.
+    if (r.gross && sum < r.gross) { r.items.push({ name: 'Items not read', amount: r.gross - sum }); sum = r.gross; }
     const paid = r.total || Math.max(0, (r.gross || sum) - r.discount);
     if (!r.items.length && paid) r.items.push({ name: 'Receipt total', amount: paid });
     ui.msg = r.items.length ? '' : 'No items found. Add them by hand, or retake the photo flat and in good light.';
@@ -238,7 +246,7 @@ function saveScan() {
   if (!s.date) { ui.msg = 'Choose a date.'; return; }
   const groups = {}; prefs.picked ||= {};
   items.forEach((x) => { const g = groups[x.to] ||= { value: 0, names: [] }; g.value += Number(x.amount); g.names.push(x.name);
-    if (!['Receipt total', 'Unreadable item'].includes(x.name) && x.name) if (x.to !== guess(x.name)) prefs.picked[itemKey(x.name)] = x.to.split('|')[1]; });
+    if (!['Receipt total', 'Unreadable item', 'Items not read'].includes(x.name) && x.name) if (x.to !== guess(x.name)) prefs.picked[itemKey(x.name)] = x.to.split('|')[1]; });
   let running = 0, given = 0;
   Object.entries(groups).forEach(([to, g]) => {
     running += g.value; const amount = Math.round(running / sum * paid) - given; given += amount;
