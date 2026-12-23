@@ -106,8 +106,130 @@ async function sync() {
   if (again) { again = false; queueSync(); }
 }
 
+/* ---------- receipt scan: the photo is read on this phone and never uploaded ---------- */
+const OCR_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+const RULES = [
+  [/PAMPERS|PMPRS|MAMY ?POKO|MERRIES|SWEETY|DIAPER|POPOK/, 's-child-0'],
+  [/MAINAN|\bTOYS?\b/, 's-child-2'],
+  [/SABUN|SOAP|SUNLIGHT|RINSO|SO ?KLIN|DETERG|TISS?UE?\b|TISU|PEPSODENT|ODOL|SH?AM?POO|SHMP|LIFEBUOY|DOWNY|MOLTO|WIPOL|BAYGON|PEWANGI|PEMBERSIH/, 's-shopping-1'],
+  [/KAOS|CELANA|KEMEJA|SANDAL|SEPATU/, 's-shopping-0'],
+  [/PERTALITE|PERTAMAX|BIO ?SOLAR|DEXLITE/, 's-transport-0'],
+  [/PARKIR|PARKING/, 's-transport-1'],
+  [/\bPLN\b|LISTRIK/, 's-bills-0'], [/PDAM/, 's-bills-1'], [/INDIHOME|PULSA|PAKET DATA|WIFI/, 's-bills-2'],
+  [/BISC|BISKUIT|WNDRLND|LEXUS|OREO|SANDW|CHOC|COKL|SNACK|CHITATO|WAFER|COOKIE|PERMEN|\bCHIPS?\b/, 's-food-2']
+];
+const itemKey = (name) => name.toUpperCase().replace(/[^A-Z0-9]/g, '');
+function guess(name) {
+  const known = prefs.learn?.[itemKey(name)];
+  const want = known || RULES.find(([re]) => re.test(name.toUpperCase()))?.[1] || 's-food-0';
+  const pairs = cats().flatMap((c) => liveSubs(c).map((s) => `${c.id}|${s.id}`));
+  return pairs.find((p) => p.split('|')[1] === want) || pairs[0] || '|';
+}
+const MONEY = '\\d{1,3}(?:[.,]\\d{3})+';
+const num = (t) => Number(String(t).replace(/\D/g, ''));
+function parseReceipt(text) {
+  const items = []; let discount = 0, total = 0, gross = 0, date = null, summary = false, pending = '';
+  for (let line of text.split('\n')) {
+    line = line.replace(/(\d)\s*([.,])\s*(\d{3})(?!\d)/g, '$1$2$3').replace(/[‘’'|_]/g, ' ').trim();
+    if (pending && new RegExp(`^${MONEY}\\W*$`).test(line)) line = pending + ' ' + line;   // price wrapped to next line
+    pending = /[A-Za-z].*\s\d{1,3}\s+\d{3,}$/.test(line) ? line : '';
+    const d = line.match(/\b(\d{2})[.\/-](\d{2})[.\/-](\d{4}|\d{2})\b/);
+    if (d && !date && +d[2] >= 1 && +d[2] <= 12 && +d[1] >= 1 && +d[1] <= 31) date = `${d[3].length === 2 ? '20' + d[3] : d[3]}-${d[2]}-${d[1]}`;
+    const amounts = line.match(new RegExp(MONEY, 'g'));
+    const value = amounts ? num(amounts[amounts.length - 1]) : 0;
+    const up = line.toUpperCase();
+    if (/VOUCHER|OUCHER|DISKON|DISCOUNT|HEMAT|POTONGAN/.test(up)) {   // money off
+      if (value && !/ANDA HEMAT/.test(up)) discount += value;
+      continue;
+    }
+    if (/CANCEL|VOID|BATAL/.test(up)) {
+      let i = items.map((x) => x.amount).lastIndexOf(value);
+      if (i < 0) i = items.findIndex((x) => Math.abs(x.amount - value) <= value * 0.002);   // one misread digit
+      if (i >= 0) items.splice(i, 1);
+      continue;
+    }
+    if (/^\W*(GRAND ?TOTAL|TOTAL BELANJA|TOTAL BAYAR|TOTAL)\b(?!.*(ITEM|DISC|HEMAT))/.test(up) && value) { total = value; summary = true; continue; }
+    if (/HARGA JUA/.test(up) && value) gross = value;
+    if (/HARGA JUA|SUB ?TOTAL|TUNAI|KEMBALI|\bCASH\b|DEBIT|KREDIT|\bPPN\b|\bDPP\b|NPWP/.test(up)) { if (items.length) summary = true; continue; }
+    if (summary || !value) continue;
+    const m = line.match(new RegExp(`^(.*?[A-Za-z].*?)\\s+(?:(\\d{1,3})\\s*[xX@]?\\s+(?:Rp\\.?\\s*)?(?:\\d[\\d.,]*)\\s+)?(?:Rp\\.?\\s*)?(${MONEY})\\W*$`));
+    const noName = !m && line.match(new RegExp(`^\\W*\\d{1,2}\\s+\\d[\\d.,]{2,}\\s+(${MONEY})\\W*$`));
+    if (m) items.push({ name: m[1].trim().slice(0, 40), amount: num(m[3]) });
+    else if (noName) items.push({ name: 'Unreadable item', amount: num(noName[1]) });
+  }
+  return { items, discount, total, gross, date };
+}
+let ocrLoading;
+function loadOcr() {
+  if (window.Tesseract) return Promise.resolve();
+  return ocrLoading ||= new Promise((ok, fail) => { const s = document.createElement('script'); s.src = OCR_URL; s.onload = ok;
+    s.onerror = () => { ocrLoading = null; s.remove(); fail(new Error('load')); }; document.head.append(s); });
+}
+async function prepare(file) {                       // bigger and grey reads better
+  const url = URL.createObjectURL(file), img = new Image(); img.src = url; await img.decode(); URL.revokeObjectURL(url);
+  const scale = Math.min(1, 1800 / img.width, 4000 / img.height), c = document.createElement('canvas');
+  c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
+  const px = g.getImageData(0, 0, c.width, c.height), p = px.data;
+  for (let i = 0; i < p.length; i += 4) p[i] = p[i + 1] = p[i + 2] = .3 * p[i] + .59 * p[i + 1] + .11 * p[i + 2];
+  g.putImageData(px, 0, 0); return c;
+}
+async function scan(file) {
+  ui.msg = 'Reading receipt… the first time can take a minute.'; render();
+  try {
+    await loadOcr();
+    const image = await prepare(file), worker = await Tesseract.createWorker('eng');
+    await worker.setParameters({ tessedit_pageseg_mode: '4' });
+    const { data } = await worker.recognize(image); await worker.terminate();
+    const r = parseReceipt(data.text), sum = r.items.reduce((a, x) => a + x.amount, 0);
+    const paid = r.total || Math.max(0, sum - r.discount);
+    if (!r.items.length && paid) r.items.push({ name: 'Receipt total', amount: paid });
+    ui.msg = r.items.length ? '' : 'No items found. Add them by hand, or retake the photo flat and in good light.';
+    ui.scan = { items: r.items.map((x) => ({ ...x, to: guess(x.name) })), discount: r.discount, paid: paid || '', gross: r.gross,
+      date: r.date && r.date <= today() ? r.date : today(), who: names()[prefs.me] };
+    if (!ui.scan.items.length) actions.additem();
+  } catch { ui.msg = 'Could not read the receipt. Scanning needs internet; check it and try again.'; }
+  render();
+}
+const fmt = (n) => n ? Number(n).toLocaleString('id-ID') : '';
+function checkText() {
+  const s = ui.scan, expected = s.items.reduce((a, x) => a + Number(x.amount || 0), 0) - s.discount, gap = Number(s.paid || 0) - expected;
+  const short = s.gross && s.gross !== expected + s.discount ? `⚠ The receipt's item total is ${rp(s.gross)}, so an item is missing or wrong. ` : '';
+  return short + `Items ${rp(expected + s.discount)}${s.discount ? ' − discounts ' + rp(s.discount) : ''}. ` + (gap === 0 ? 'Matches the amount paid ✓' : `Differs from amount paid by ${rp(Math.abs(gap))}. Please check the items.`);
+}
+function reviewScreen() {
+  const s = ui.scan, options = (sel) => cats().map((c) => liveSubs(c).map((v) => `<option value="${esc(c.id + '|' + v.id)}" ${sel === c.id + '|' + v.id ? 'selected' : ''}>${esc(c.name)} › ${esc(v.name)}</option>`).join('')).join('');
+  return `<h1>Check receipt</h1><p class="muted">Fix anything that was read wrongly.</p>
+${s.items.map((x, i) => `<div class="card"><div class="row"><input data-r="name" data-i="${i}" aria-label="Item name" value="${esc(x.name)}"><button class="plain red" data-a="delitem" data-v="${i}" aria-label="Remove item">×</button></div>
+<div class="row" style="margin-top:6px"><input data-r="amount" data-i="${i}" aria-label="Item price" inputmode="numeric" style="width:110px;flex:none" value="${fmt(x.amount)}"><select data-r="to" data-i="${i}" aria-label="Category" class="grow" style="min-height:44px;border:1px solid #D5DBD7;border-radius:12px;background:#fff;font:inherit">${options(x.to)}</select></div></div>`).join('')}
+<button data-a="additem">+ Add item</button>
+<label class="card">Amount paid (Rp)<input data-r="paid" inputmode="numeric" value="${fmt(s.paid)}"></label>
+<p class="muted" id="check">${checkText()}</p>
+<label>Date<input type="date" data-r="date" value="${esc(s.date)}"></label>
+<h2>Paid by</h2><div class="wrap">${names().map((n) => choice('scanwho', n, n, n === s.who)).join('')}</div>
+<p class="muted" role="status">${esc(ui.msg)}</p>
+<button class="primary" data-a="savescan">Save</button><button data-a="cancelscan">Cancel</button>`;
+}
+// One entry per sub-category; discounts are shared so the entries add up to the amount paid.
+function saveScan() {
+  const s = ui.scan, items = s.items.filter((x) => Number(x.amount) > 0), paid = Number(s.paid);
+  const sum = items.reduce((a, x) => a + Number(x.amount), 0);
+  if (!sum || !paid) { ui.msg = 'Enter the items and the amount paid.'; return; }
+  if (!s.date) { ui.msg = 'Choose a date.'; return; }
+  const groups = {}; prefs.learn ||= {};
+  items.forEach((x) => { const g = groups[x.to] ||= { value: 0, names: [] }; g.value += Number(x.amount); g.names.push(x.name);
+    if (!['Receipt total', 'Unreadable item'].includes(x.name) && x.name) prefs.learn[itemKey(x.name)] = x.to.split('|')[1]; });
+  let running = 0, given = 0;
+  Object.entries(groups).forEach(([to, g]) => {
+    running += g.value; const amount = Math.round(running / sum * paid) - given; given += amount;
+    const [cat, sub] = to.split('|');
+    if (amount > 0) put({ id: uid(), k: 'e', amount, cat, sub, note: g.names.join(', ').slice(0, 200), date: s.date, who: s.who });
+  });
+  ui.month = s.date.slice(0, 7); ui.filter = null; ui.scan = null; ui.msg = ''; ui.tab = 'history';
+}
+
 /* ---------- screens ---------- */
-const ui = { tab: 'add', month: today().slice(0, 7), kind: 'e', source: null, type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
+const ui = { tab: 'add', month: today().slice(0, 7), kind: 'e', source: null, scan: null, type: 'Total', open: null, filter: null, details: false, setOpen: null, msg: '' };
 const blank = () => ({ id: null, amount: '', cat: null, sub: null, note: '', date: today(), who: names()[prefs.me] });
 let form = blank();
 
@@ -116,6 +238,7 @@ const choice = (action, v, label, sel, cls = 'on') => `<button data-a="${action}
 
 const screens = {
   add() {
+    if (ui.scan) return reviewScreen();
     const kindBar = form.id ? '' : `<div class="seg" style="grid-template-columns:1fr 1fr">${[['e','Expense'],['i','Income']].map(([k, n]) => choice('kind', k, n, ui.kind === k, 'sel')).join('')}</div>`;
     if (ui.kind === 'i') {
       const list = sources(), src = list.find((c) => c.id === ui.source) || list[0];
@@ -131,7 +254,7 @@ const screens = {
     }
     const list = cats(), cat = list.find((c) => c.id === form.cat) || list[0], subs = liveSubs(cat), sub = subs.find((s) => s.id === form.sub) || subs[0];
     form.cat = cat?.id || null; form.sub = sub?.id || null;
-    return `<h1>${form.id ? 'Edit expense' : 'Add expense'}</h1>${kindBar}
+    return `<h1>${form.id ? 'Edit expense' : 'Add expense'}</h1>${kindBar}${form.id ? '' : '<button data-a="pick">📷 Scan receipt</button><input type="file" id="receipt" accept="image/*" hidden>'}
 <label class="card">Amount (Rp)<input id="amount" data-f="amount" inputmode="numeric" placeholder="0" value="${esc(form.amount)}"></label>
 <h2>Category</h2><div class="wrap">${list.map((c) => choice('cat', c.id, c.name || 'Unnamed', c === cat)).join('')}</div>
 <h2>Sub-category</h2><div class="wrap">${subs.map((s) => choice('sub', s.id, s.name || 'Unnamed', s === sub)).join('') || '<p class="muted">None yet. Add one in Setting.</p>'}</div>
@@ -194,6 +317,10 @@ const actions = {
   source: (v) => { ui.source = v; },
   delsource: (v) => { if (confirm('Delete this income source?')) put({ ...db.rec[v], del: true }); },
   addsource: () => put({ id: 'i-' + uid(), k: 'ic', name: 'New source', order: Date.now() }),
+  pick: () => { $('receipt').click(); },
+  additem: () => { ui.scan.items.push({ name: '', amount: 0, to: guess('') }); },
+  delitem: (v) => { ui.scan.items.splice(Number(v), 1); },
+  scanwho: (v) => { ui.scan.who = v; }, savescan: () => saveScan(), cancelscan: () => { ui.scan = null; ui.msg = ''; },
   cat: (v) => { form.cat = v; form.sub = null; }, sub: (v) => { form.sub = v; }, who: (v) => { form.who = v; },
   save() {
     const amount = Number(form.amount.replace(/\D/g, ''));
@@ -259,15 +386,23 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-a]'); if (!b) return;
   const a = b.dataset.a;
   await actions[a](b.dataset.v);
-  if (!['on', 'import', 'export', 'code', 'syncnow'].includes(a)) render();
+  if (!['on', 'import', 'export', 'code', 'syncnow', 'pick'].includes(a)) render();
 });
 document.addEventListener('input', (e) => {
+  const r = e.target.dataset.r;
+  if (r && ui.scan) {
+    let v = e.target.value;
+    if (r === 'amount' || r === 'paid') { v = Number(v.replace(/\D/g, '').slice(0, 12)); e.target.value = fmt(v); }
+    if (r === 'paid' || r === 'date') ui.scan[r] = v; else ui.scan.items[e.target.dataset.i][r] = v;
+    $('check').textContent = checkText(); return;
+  }
   const f = e.target.dataset.f; if (!f) return;
   if (f === 'amount') { const d = e.target.value.replace(/\D/g, '').slice(0, 12); e.target.value = d ? Number(d).toLocaleString('id-ID') : ''; }
   form[f] = e.target.value;
 });
 document.addEventListener('change', async (e) => {
   const t = e.target, v = t.value.trim();
+  if (t.id === 'receipt') { if (t.files[0]) await scan(t.files[0]); return; }
   if (t.id === 'file' && t.files[0]) {
     try { alert(`Imported ${importData(JSON.parse(await t.files[0].text()))} items.`); } catch { alert('This is not a valid backup file.'); }
     return render();
