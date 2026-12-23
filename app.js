@@ -154,7 +154,7 @@ function parseReceipt(text) {
     if (summary || !value) continue;
     const m = line.match(new RegExp(`^(.*?[A-Za-z].*?)\\s+(?:(\\d{1,3})\\s*[xX@]?\\s+(?:Rp\\.?\\s*)?(?:\\d[\\d.,]*)\\s+)?(?:Rp\\.?\\s*)?(${MONEY})\\W*$`));
     const noName = !m && line.match(new RegExp(`^\\W*\\d{1,2}\\s+\\d[\\d.,]{2,}\\s+(${MONEY})\\W*$`));
-    if (m) items.push({ name: m[1].trim().slice(0, 40), amount: num(m[3]) });
+    if (m) items.push({ name: m[1].replace(/(\s+\d{1,2})?\s+\d{4,6}$/, '').trim().slice(0, 40), amount: num(m[3]) });
     else if (noName) items.push({ name: 'Unreadable item', amount: num(noName[1]) });
   }
   return { items, discount, total, gross, date };
@@ -165,11 +165,16 @@ function loadOcr() {
   return ocrLoading ||= new Promise((ok, fail) => { const s = document.createElement('script'); s.src = OCR_URL; s.onload = ok;
     s.onerror = () => { ocrLoading = null; s.remove(); fail(new Error('load')); }; document.head.append(s); });
 }
-async function prepare(file) {                       // bigger and grey reads better
+async function loadPhoto(file) {
   const url = URL.createObjectURL(file), img = new Image(); img.src = url; await img.decode(); URL.revokeObjectURL(url);
-  const scale = Math.min(1, 1800 / img.width, 4000 / img.height), c = document.createElement('canvas');
+  return img;
+}
+// The reader is sensitive to text size, so the photo is tried at several widths.
+const WIDTHS = [1000, 750, 1250, 1500];
+function prepare(img, width) {
+  const scale = Math.min(width / img.width, 4000 / img.height), c = document.createElement('canvas');
   c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-  const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(img, 0, 0, c.width, c.height);
   const px = g.getImageData(0, 0, c.width, c.height), p = px.data;
   for (let i = 0; i < p.length; i += 4) p[i] = p[i + 1] = p[i + 2] = .3 * p[i] + .59 * p[i + 1] + .11 * p[i + 2];
   g.putImageData(px, 0, 0); return c;
@@ -178,11 +183,20 @@ async function scan(file) {
   ui.msg = 'Reading receipt… the first time can take a minute.'; render();
   try {
     await loadOcr();
-    const image = await prepare(file), worker = await Tesseract.createWorker('eng');
-    await worker.setParameters({ tessedit_pageseg_mode: '4' });
-    const { data } = await worker.recognize(image); await worker.terminate();
-    const r = parseReceipt(data.text), sum = r.items.reduce((a, x) => a + x.amount, 0);
-    const paid = r.total || Math.max(0, sum - r.discount);
+    const photo = await loadPhoto(file), worker = await Tesseract.createWorker('eng');
+    await worker.setParameters({ tessedit_pageseg_mode: '6' });
+    let r, best = Infinity, sum = 0;
+    for (const [i, width] of WIDTHS.entries()) {
+      ui.msg = `Reading receipt… try ${i + 1} of up to ${WIDTHS.length}`; render();
+      const { data } = await worker.recognize(prepare(photo, width));
+      const found = parseReceipt(data.text), total = found.items.reduce((a, x) => a + x.amount, 0);
+      // Best result: items add up to the receipt's own item total; otherwise the most items read.
+      const miss = found.gross ? Math.abs(found.gross - total) : 1e12 - found.items.length;
+      if (miss < best) { best = miss; r = found; sum = total; }
+      if (miss === 0) break;
+    }
+    await worker.terminate();
+    const paid = r.total || Math.max(0, (r.gross || sum) - r.discount);
     if (!r.items.length && paid) r.items.push({ name: 'Receipt total', amount: paid });
     ui.msg = r.items.length ? '' : 'No items found. Add them by hand, or retake the photo flat and in good light.';
     ui.scan = { items: r.items.map((x) => ({ ...x, to: guess(x.name) })), discount: r.discount, paid: paid || '', gross: r.gross,
