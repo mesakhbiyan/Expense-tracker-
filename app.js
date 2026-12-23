@@ -108,22 +108,14 @@ async function sync() {
 
 /* ---------- receipt scan: the photo is read on this phone and never uploaded ---------- */
 const OCR_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
-const RULES = [
-  [/PAMPERS|PMPRS|MAMY ?POKO|MERRIES|SWEETY|DIAPER|POPOK/, 's-child-0'],
-  [/MAINAN|\bTOYS?\b/, 's-child-2'],
-  [/SABUN|SOAP|SUNLIGHT|RINSO|SO ?KLIN|DETERG|TISS?UE?\b|TISU|PEPSODENT|ODOL|SH?AM?POO|SHMP|LIFEBUOY|DOWNY|MOLTO|WIPOL|BAYGON|PEWANGI|PEMBERSIH/, 's-shopping-1'],
-  [/KAOS|CELANA|KEMEJA|SANDAL|SEPATU/, 's-shopping-0'],
-  [/PERTALITE|PERTAMAX|BIO ?SOLAR|DEXLITE/, 's-transport-0'],
-  [/PARKIR|PARKING/, 's-transport-1'],
-  [/\bPLN\b|LISTRIK/, 's-bills-0'], [/PDAM/, 's-bills-1'], [/INDIHOME|PULSA|PAKET DATA|WIFI/, 's-bills-2'],
-  [/BISC|BISKUIT|WNDRLND|LEXUS|OREO|SANDW|CHOC|COKL|SNACK|CHITATO|WAFER|COOKIE|PERMEN|\bCHIPS?\b/, 's-food-2']
-];
 const itemKey = (name) => name.toUpperCase().replace(/[^A-Z0-9]/g, '');
+// Receipt items go to Shopping unless you changed that item before.
 function guess(name) {
-  const known = prefs.learn?.[itemKey(name)];
-  const want = known || RULES.find(([re]) => re.test(name.toUpperCase()))?.[1] || 's-food-0';
-  const pairs = cats().flatMap((c) => liveSubs(c).map((s) => `${c.id}|${s.id}`));
-  return pairs.find((p) => p.split('|')[1] === want) || pairs[0] || '|';
+  const pairs = cats().flatMap((c) => liveSubs(c).map((v) => ({ to: `${c.id}|${v.id}`, cat: c, sub: v })));
+  const known = pairs.find((x) => x.sub.id === prefs.picked?.[itemKey(name)]);
+  if (known) return known.to;
+  const shop = pairs.filter((x) => x.cat.id === 'c-shopping' || /^(shopping|belanja)$/i.test(x.cat.name.trim()));
+  return (shop.find((x) => /grocer|household|belanja/i.test(x.sub.name)) || shop[0] || pairs[0])?.to || '|';
 }
 const MONEY = '\\d{1,3}(?:[.,]\\d{3})+';
 const num = (t) => Number(String(t).replace(/\D/g, ''));
@@ -131,6 +123,8 @@ function parseReceipt(text) {
   const items = []; let discount = 0, total = 0, gross = 0, date = null, summary = false, pending = '';
   for (let line of text.split('\n')) {
     line = line.replace(/(\d)\s*([.,])\s*(\d{3})(?!\d)/g, '$1$2$3').replace(/[‘’'|_]/g, ' ').trim();
+    if (/[A-Za-z].*\d\D*\s\d{1,3}\s?\d{3}\W*$/.test(line) && !/NPWP|RT |RW /i.test(line))
+      line = line.replace(/\s(\d{1,3}) ?(\d{3})(\W*)$/, ' $1.$2$3');
     if (pending && new RegExp(`^${MONEY}\\W*$`).test(line)) line = pending + ' ' + line;   // price wrapped to next line
     pending = /[A-Za-z].*\s\d{1,3}\s+\d{3,}$/.test(line) ? line : '';
     const d = line.match(/\b(\d{2})[.\/-](\d{2})[.\/-](\d{4}|\d{2})\b/);
@@ -171,6 +165,16 @@ async function loadPhoto(file) {
 }
 // The reader is sensitive to text size, so the photo is tried at several widths.
 const WIDTHS = [1000, 750, 1250, 1500];
+// Fill a gap with lines that another attempt read, but only if they add up exactly.
+function combine(best, others, gap) {
+  const key = (x) => itemKey(x.name).slice(0, 5), have = new Set(best.map(key)), extra = [];
+  others.flat().forEach((x) => { if (!have.has(key(x))) { have.add(key(x)); extra.push(x); } });
+  for (let mask = 1; mask < 1 << Math.min(extra.length, 12); mask++) {
+    const pick = extra.filter((_, i) => mask >> i & 1);
+    if (pick.reduce((a, x) => a + x.amount, 0) === gap) return [...best, ...pick];
+  }
+  return best;
+}
 function prepare(img, width) {
   const scale = Math.min(width / img.width, 4000 / img.height), c = document.createElement('canvas');
   c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
@@ -185,17 +189,19 @@ async function scan(file) {
     await loadOcr();
     const photo = await loadPhoto(file), worker = await Tesseract.createWorker('eng');
     await worker.setParameters({ tessedit_pageseg_mode: '6' });
-    let r, best = Infinity, sum = 0;
+    let r, best = Infinity, sum = 0; const reads = [];
     for (const [i, width] of WIDTHS.entries()) {
       ui.msg = `Reading receipt… try ${i + 1} of up to ${WIDTHS.length}`; render();
       const { data } = await worker.recognize(prepare(photo, width));
       const found = parseReceipt(data.text), total = found.items.reduce((a, x) => a + x.amount, 0);
       // Best result: items add up to the receipt's own item total; otherwise the most items read.
       const miss = found.gross ? Math.abs(found.gross - total) : 1e12 - found.items.length;
+      reads.push(found.items);
       if (miss < best) { best = miss; r = found; sum = total; }
       if (miss === 0) break;
     }
     await worker.terminate();
+    if (r.gross && sum !== r.gross) { r.items = combine(r.items, reads, r.gross - sum); sum = r.items.reduce((a, x) => a + x.amount, 0); }
     const paid = r.total || Math.max(0, (r.gross || sum) - r.discount);
     if (!r.items.length && paid) r.items.push({ name: 'Receipt total', amount: paid });
     ui.msg = r.items.length ? '' : 'No items found. Add them by hand, or retake the photo flat and in good light.';
@@ -230,9 +236,9 @@ function saveScan() {
   const sum = items.reduce((a, x) => a + Number(x.amount), 0);
   if (!sum || !paid) { ui.msg = 'Enter the items and the amount paid.'; return; }
   if (!s.date) { ui.msg = 'Choose a date.'; return; }
-  const groups = {}; prefs.learn ||= {};
+  const groups = {}; prefs.picked ||= {};
   items.forEach((x) => { const g = groups[x.to] ||= { value: 0, names: [] }; g.value += Number(x.amount); g.names.push(x.name);
-    if (!['Receipt total', 'Unreadable item'].includes(x.name) && x.name) prefs.learn[itemKey(x.name)] = x.to.split('|')[1]; });
+    if (!['Receipt total', 'Unreadable item'].includes(x.name) && x.name) if (x.to !== guess(x.name)) prefs.picked[itemKey(x.name)] = x.to.split('|')[1]; });
   let running = 0, given = 0;
   Object.entries(groups).forEach(([to, g]) => {
     running += g.value; const amount = Math.round(running / sum * paid) - given; given += amount;
